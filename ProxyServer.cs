@@ -5,6 +5,7 @@ using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Text;
 using Prxy.IO;
+using Prxy.Logging;
 using Prxy.Models;
 
 namespace Prxy;
@@ -18,8 +19,9 @@ public sealed class ProxyServer
     private readonly TimeSpan _timeout;
     private readonly UpstreamProxy? _upstreamProxy;
     private readonly AuthCredentials? _auth;
+    private readonly FileLogger _logger;
 
-    public ProxyServer(IPAddress bindAddress, int port, string? upstream, AuthCredentials? auth, bool log, bool insecure, TimeSpan timeout)
+    public ProxyServer(IPAddress bindAddress, int port, string? upstream, AuthCredentials? auth, bool log, bool insecure, TimeSpan timeout, FileLogger logger)
     {
         _bindAddress = bindAddress;
         _port = port;
@@ -27,6 +29,7 @@ public sealed class ProxyServer
         _insecure = insecure;
         _timeout = timeout;
         _auth = auth;
+        _logger = logger;
         if (!string.IsNullOrWhiteSpace(upstream))
             _upstreamProxy = ParseForwardUrl(upstream);
     }
@@ -41,14 +44,16 @@ public sealed class ProxyServer
             {
                 listener = new TcpListener(_bindAddress, _port);
                 listener.Start();
+                _logger.Info($"Listener started on {_bindAddress}:{_port}.");
                 registration = cancellationToken.Register(() =>
                 {
                     try
                     {
                         listener.Stop();
                     }
-                    catch
+                    catch (Exception ex)
                     {
+                        _logger.Warning("Failed to stop listener during cancellation.", ex);
                     }
                 });
 
@@ -60,12 +65,15 @@ public sealed class ProxyServer
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
+                _logger.Info("Listener loop canceled.");
                 break;
             }
-            catch (Exception)
+            catch (Exception ex)
             {
                 if (cancellationToken.IsCancellationRequested)
                     break;
+
+                _logger.Error("Listener loop error. Restarting listener in 500ms.", ex);
 
                 try
                 {
@@ -83,8 +91,9 @@ public sealed class ProxyServer
                 {
                     listener?.Dispose();
                 }
-                catch
+                catch (Exception ex)
                 {
+                    _logger.Warning("Failed to dispose listener.", ex);
                 }
             }
         }
@@ -92,10 +101,12 @@ public sealed class ProxyServer
 
     private async Task HandleConnectionAsync(Socket clientSocket, CancellationToken cancellationToken)
     {
+        var remoteEndpointText = "unknown";
         try
         {
             using (clientSocket)
             {
+                remoteEndpointText = clientSocket.RemoteEndPoint?.ToString() ?? "unknown";
                 ConfigureSocket(clientSocket);
                 var localEndPoint = clientSocket.LocalEndPoint as IPEndPoint;
                 var remoteEndPoint = clientSocket.RemoteEndPoint as IPEndPoint;
@@ -129,8 +140,9 @@ public sealed class ProxyServer
                 }
             }
         }
-        catch (Exception)
+        catch (Exception ex)
         {
+            LogUnexpected($"Unhandled connection error from {remoteEndpointText}", ex, cancellationToken);
         }
     }
 
@@ -268,8 +280,9 @@ public sealed class ProxyServer
                 await RelayBidirectionalAsync(requestStream, upstreamStream, _timeout, cancellationToken);
                 LogRequest("SOCKS5", url, "200", clientStream.BytesWritten);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                _logger.Warning($"SOCKS5 failed for {url}", ex);
                 LogRequest("SOCKS5", url, "503", clientStream.BytesWritten);
                 try
                 {
@@ -378,8 +391,9 @@ public sealed class ProxyServer
                     {
                         result = await clientUdpSocket.ReceiveFromAsync(buffer, SocketFlags.None, clientReceiveAny, sessionCts.Token);
                     }
-                    catch
+                    catch (Exception ex)
                     {
+                        LogUnexpected($"SOCKS5-UDP client receive error for {url}", ex, sessionCts.Token);
                         break;
                     }
 
@@ -414,8 +428,9 @@ public sealed class ProxyServer
                             Interlocked.Add(ref bytesRelayed, payloadLength);
                         }
                     }
-                    catch
+                    catch (Exception ex)
                     {
+                        LogUnexpected($"SOCKS5-UDP client-to-remote send error for {url}", ex, sessionCts.Token);
                     }
                 }
             });
@@ -431,8 +446,9 @@ public sealed class ProxyServer
                     {
                         result = await remoteUdpSocket.ReceiveFromAsync(buffer, SocketFlags.None, remoteReceiveAny, sessionCts.Token);
                     }
-                    catch
+                    catch (Exception ex)
                     {
+                        LogUnexpected($"SOCKS5-UDP remote receive error for {url}", ex, sessionCts.Token);
                         break;
                     }
 
@@ -464,8 +480,9 @@ public sealed class ProxyServer
                             Interlocked.Add(ref bytesRelayed, result.ReceivedBytes);
                         }
                     }
-                    catch
+                    catch (Exception ex)
                     {
+                        LogUnexpected($"SOCKS5-UDP remote-to-client send error for {url}", ex, sessionCts.Token);
                     }
                 }
             });
@@ -496,15 +513,17 @@ public sealed class ProxyServer
                 {
                     await Task.WhenAll(controlTask, upstreamControlTask, clientToRemoteTask, remoteToClientTask, watchdogTask);
                 }
-                catch
+                catch (Exception ex)
                 {
+                    LogUnexpected($"SOCKS5-UDP cleanup error for {url}", ex, sessionCts.Token);
                 }
             }
 
             LogRequest("SOCKS5-UDP", url, "200", Interlocked.Read(ref bytesRelayed));
         }
-        catch (Exception)
+        catch (Exception ex)
         {
+            _logger.Warning($"SOCKS5-UDP failed for {url}", ex);
             LogRequest("SOCKS5-UDP", url, "503", Interlocked.Read(ref bytesRelayed));
             try
             {
@@ -752,8 +771,9 @@ public sealed class ProxyServer
             await RelayBidirectionalAsync(inputCombinedStream, upstreamStream, _timeout, cancellationToken);
             LogRequest("SOCKS4", url, "200", clientStream.BytesWritten);
         }
-        catch (Exception)
+        catch (Exception ex)
         {
+            _logger.Warning($"SOCKS4 failed for {url}", ex);
             LogRequest("SOCKS4", url, "503", clientStream.BytesWritten);
             try
             {
@@ -786,8 +806,9 @@ public sealed class ProxyServer
             await RelayBidirectionalAsync(inputCombinedStream, upstreamStream, _timeout, cancellationToken);
             LogRequest("TLS-SNI", url, "200", clientStream.BytesWritten);
         }
-        catch (Exception)
+        catch (Exception ex)
         {
+            _logger.Warning($"TLS-SNI failed for {url}", ex);
             LogRequest("TLS-SNI", url, "503", clientStream.BytesWritten);
         }
         finally
@@ -876,8 +897,9 @@ public sealed class ProxyServer
                 await RelayBidirectionalAsync(inputCombinedStream, upstreamStream, _timeout, cancellationToken);
                 LogRequest("CONNECT", url, "200", clientStream.BytesWritten);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                _logger.Warning($"CONNECT failed for {url}", ex);
                 LogRequest("CONNECT", url, "503", clientStream.BytesWritten);
                 var errorResponse = Encoding.ASCII.GetBytes("HTTP/1.1 503 Service Unavailable\r\n\r\n");
                 try
@@ -932,8 +954,9 @@ public sealed class ProxyServer
                 await RelayBidirectionalAsync(inputCombinedStream, upstreamStream, _timeout, cancellationToken);
                 LogRequest(method, requestUrl, "200", clientStream.BytesWritten);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                _logger.Warning($"{method} failed for {requestUrl}", ex);
                 LogRequest(method, requestUrl, "503", clientStream.BytesWritten);
                 var errorResponse = Encoding.ASCII.GetBytes("HTTP/1.1 503 Service Unavailable\r\n\r\n");
                 try
@@ -1435,9 +1458,37 @@ public sealed class ProxyServer
         return $"{(double)bytes / (1024 * 1024):F2} MB";
     }
 
+    private void LogUnexpected(string context, Exception ex, CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested || ex is OperationCanceledException or ObjectDisposedException)
+            return;
+
+        if (ex is AggregateException aggregateException)
+        {
+            var hasUnexpected = false;
+            var flattened = aggregateException.Flatten();
+            for (var i = 0; i < flattened.InnerExceptions.Count; i++)
+            {
+                if (flattened.InnerExceptions[i] is not (OperationCanceledException or ObjectDisposedException))
+                {
+                    hasUnexpected = true;
+                    break;
+                }
+            }
+            if (!hasUnexpected)
+                return;
+        }
+
+        _logger.Error(context, ex);
+    }
+
     private void LogRequest(string method, string url, string status, long bytes)
     {
         if (_log)
-            Console.WriteLine($"[{method}] {url} -> {status} ({FormatBytes(bytes)})");
+        {
+            var line = $"[{method}] {url} -> {status} ({FormatBytes(bytes)})";
+            Console.WriteLine(line);
+            _logger.Info(line);
+        }
     }
 }

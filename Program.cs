@@ -1,4 +1,7 @@
 using System.Net;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using Prxy.Logging;
 using Prxy.Models;
 
 namespace Prxy;
@@ -14,6 +17,7 @@ public sealed class Program
         var auth = (AuthCredentials?)null;
         var log = false;
         var insecure = false;
+        var logFilePath = Path.Combine(string.IsNullOrWhiteSpace(AppContext.BaseDirectory) ? Directory.GetCurrentDirectory() : AppContext.BaseDirectory, "prxy.log");
 
         for (var i = 0; i < args.Length; i++)
         {
@@ -25,6 +29,16 @@ public sealed class Program
             }
             else if (string.Equals(arg, "--log", StringComparison.OrdinalIgnoreCase))
                 log = true;
+            else if (string.Equals(arg, "--log-file", StringComparison.OrdinalIgnoreCase))
+            {
+                if (i + 1 >= args.Length || string.IsNullOrWhiteSpace(args[++i]))
+                {
+                    Console.Error.WriteLine("Error: Missing value for --log-file.");
+                    PrintUsage();
+                    return 1;
+                }
+                logFilePath = args[i];
+            }
             else if (string.Equals(arg, "--insecure", StringComparison.OrdinalIgnoreCase))
                 insecure = true;
             else if (string.Equals(arg, "--port", StringComparison.OrdinalIgnoreCase))
@@ -92,16 +106,57 @@ public sealed class Program
             }
         }
 
+        using var logger = new FileLogger(logFilePath);
+        AppDomain.CurrentDomain.UnhandledException += (sender, eventArgs) =>
+        {
+            if (eventArgs.ExceptionObject is Exception ex)
+                logger.Fatal($"Unhandled AppDomain exception (IsTerminating={eventArgs.IsTerminating}).", ex);
+            else
+                logger.Warning($"Unhandled AppDomain exception object (IsTerminating={eventArgs.IsTerminating}): {eventArgs.ExceptionObject}");
+        };
+        TaskScheduler.UnobservedTaskException += (sender, eventArgs) =>
+        {
+            logger.Error("Unobserved task exception.", eventArgs.Exception);
+        };
+
+        var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "unknown";
+        logger.Info($"Starting Prxy v{version} | OS={RuntimeInformation.OSDescription} | Arch={RuntimeInformation.ProcessArchitecture} | Runtime={RuntimeInformation.FrameworkDescription} | Bind={bindAddress}:{port} | Upstream={FormatUpstreamForLog(upstream)} | AuthEnabled={auth != null} | Insecure={insecure} | Timeout={timeoutSeconds}s | ConsoleLog={log} | LogFile={logger.FilePath}");
+
         using var cts = new CancellationTokenSource();
         Console.CancelKeyPress += (sender, eventArgs) =>
         {
             eventArgs.Cancel = true;
+            logger.Info("CancelKeyPress received. Initiating shutdown.");
             cts.Cancel();
         };
 
-        var server = new ProxyServer(bindAddress, port, upstream, auth, log, insecure, TimeSpan.FromSeconds(timeoutSeconds));
-        await server.RunAsync(cts.Token);
-        return 0;
+        try
+        {
+            var server = new ProxyServer(bindAddress, port, upstream, auth, log, insecure, TimeSpan.FromSeconds(timeoutSeconds), logger);
+            await server.RunAsync(cts.Token);
+            logger.Info("Prxy stopped cleanly (exit code 0).");
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            logger.Fatal("Fatal error in Main.", ex);
+            Console.Error.WriteLine($"Fatal error: {ex.Message}. See log file: {logger.FilePath}");
+            return 1;
+        }
+    }
+
+    private static string FormatUpstreamForLog(string? upstream)
+    {
+        if (string.IsNullOrWhiteSpace(upstream))
+            return "none";
+
+        if (!Uri.TryCreate(upstream, UriKind.Absolute, out var uri))
+            return "<invalid>";
+
+        var scheme = uri.Scheme.ToLowerInvariant();
+        var port = uri.Port > 0 ? uri.Port : (scheme == "https" ? 443 : 80);
+        var hasAuth = !string.IsNullOrEmpty(uri.UserInfo);
+        return hasAuth ? $"{scheme}://<redacted>@{uri.Host}:{port}" : $"{scheme}://{uri.Host}:{port}";
     }
 
     private static void PrintUsage()
@@ -118,6 +173,7 @@ public sealed class Program
         Console.WriteLine("  --upstream <url>      Upstream proxy URL (accepts http, https, socks4, socks5)");
         Console.WriteLine("                        e.g. http://user:pass@host:port or socks5://host:port");
         Console.WriteLine("  --log                 Log requests (method, target URL, response status, payload size)");
+        Console.WriteLine("  --log-file <path>     Path to diagnostic log file (default: prxy.log next to executable)");
         Console.WriteLine("  --insecure            Ignore all TLS/SSL certificate and validation errors");
         Console.WriteLine("  --timeout <seconds>   Connection and operation timeout in seconds (default: 60)");
         Console.WriteLine("  --help, -h            Show this help information");
