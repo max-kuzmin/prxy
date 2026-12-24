@@ -18,16 +18,18 @@ public sealed class ProxyServer
     private readonly bool _insecure;
     private readonly TimeSpan _timeout;
     private readonly UpstreamProxy? _upstreamProxy;
+    private readonly DomainBypassList _bypassList;
     private readonly AuthCredentials? _auth;
     private readonly FileLogger _logger;
 
-    public ProxyServer(IPAddress bindAddress, int port, string? upstream, AuthCredentials? auth, bool log, bool insecure, TimeSpan timeout, FileLogger logger)
+    public ProxyServer(IPAddress bindAddress, int port, string? upstream, DomainBypassList bypassList, AuthCredentials? auth, bool log, bool insecure, TimeSpan timeout, FileLogger logger)
     {
         _bindAddress = bindAddress;
         _port = port;
         _log = log;
         _insecure = insecure;
         _timeout = timeout;
+        _bypassList = bypassList;
         _auth = auth;
         _logger = logger;
         if (!string.IsNullOrWhiteSpace(upstream))
@@ -175,7 +177,7 @@ public sealed class ProxyServer
             if (authHeader[0] != 0x01)
             {
                 await clientStream.WriteAsync(new byte[] { 0x01, 0xFF }, cancellationToken);
-                LogRequest("SOCKS5", "socks5://client", "407", clientStream.BytesWritten);
+                LogRequest("SOCKS5", "socks5://client", "407", clientStream.BytesWritten, false);
                 return;
             }
 
@@ -194,7 +196,7 @@ public sealed class ProxyServer
             if (username != _auth.Username || password != _auth.Password)
             {
                 await clientStream.WriteAsync(new byte[] { 0x01, 0xFF }, cancellationToken);
-                LogRequest("SOCKS5", "socks5://client", "407", clientStream.BytesWritten);
+                LogRequest("SOCKS5", "socks5://client", "407", clientStream.BytesWritten, false);
                 return;
             }
 
@@ -260,10 +262,10 @@ public sealed class ProxyServer
 
             if (cmd == 0x03)
             {
-                if (_upstreamProxy != null && !string.Equals(_upstreamProxy.Scheme, "socks5", StringComparison.OrdinalIgnoreCase))
+                if (_upstreamProxy != null && !string.Equals(_upstreamProxy.Scheme, "socks5", StringComparison.OrdinalIgnoreCase) && _bypassList.IsEmpty)
                 {
                     await clientStream.WriteAsync(new byte[] { 0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0 }, cancellationToken);
-                    LogRequest("SOCKS5-UDP", $"socks5://{targetHost}:{targetPort}", "501", clientStream.BytesWritten);
+                    LogRequest("SOCKS5-UDP", $"socks5://{targetHost}:{targetPort}", "501", clientStream.BytesWritten, false);
                     return;
                 }
 
@@ -272,18 +274,19 @@ public sealed class ProxyServer
             }
 
             var url = $"socks5://{targetHost}:{targetPort}";
+            var bypassed = ShouldBypassUpstream(targetHost);
             Stream? upstreamStream = null;
             try
             {
                 upstreamStream = await ConnectUpstreamAsync(targetHost, targetPort, cancellationToken);
                 await clientStream.WriteAsync(new byte[] { 0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0 }, cancellationToken);
                 await RelayBidirectionalAsync(requestStream, upstreamStream, _timeout, cancellationToken);
-                LogRequest("SOCKS5", url, "200", clientStream.BytesWritten);
+                LogRequest("SOCKS5", url, "200", clientStream.BytesWritten, bypassed);
             }
             catch (Exception ex)
             {
                 _logger.Warning($"SOCKS5 failed for {url}", ex);
-                LogRequest("SOCKS5", url, "503", clientStream.BytesWritten);
+                LogRequest("SOCKS5", url, "503", clientStream.BytesWritten, bypassed);
                 try
                 {
                     await clientStream.WriteAsync(new byte[] { 0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0 }, cancellationToken);
@@ -308,9 +311,15 @@ public sealed class ProxyServer
         var url = $"socks5://{targetHost}:{targetPort}";
         Socket? clientUdpSocket = null;
         Socket? remoteUdpSocket = null;
+        Socket? directUdpSocket = null;
         TcpClient? upstreamTcp = null;
         NetworkStream? upstreamStream = null;
         long bytesRelayed = 0;
+
+        var upstreamIsSocks5 = _upstreamProxy != null && string.Equals(_upstreamProxy.Scheme, "socks5", StringComparison.OrdinalIgnoreCase);
+        var associateBypassed = ShouldBypassUpstream(targetHost);
+        var useUpstreamUdp = upstreamIsSocks5 && !associateBypassed;
+        var bypassOnlyDirect = _upstreamProxy != null && !upstreamIsSocks5 && !_bypassList.IsEmpty;
 
         try
         {
@@ -321,23 +330,26 @@ public sealed class ProxyServer
             var boundEndPoint = (IPEndPoint)clientUdpSocket.LocalEndPoint!;
 
             IPEndPoint? upstreamRelayEndPoint = null;
-            if (_upstreamProxy != null)
+            if (useUpstreamUdp)
             {
                 using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 connectCts.CancelAfter(_timeout);
 
                 upstreamTcp = new TcpClient();
                 ConfigureSocket(upstreamTcp.Client);
-                await upstreamTcp.ConnectAsync(_upstreamProxy.Host, _upstreamProxy.Port, connectCts.Token);
+                await upstreamTcp.ConnectAsync(_upstreamProxy!.Host, _upstreamProxy.Port, connectCts.Token);
                 upstreamStream = upstreamTcp.GetStream();
                 upstreamRelayEndPoint = await UpstreamSocks5UdpAssociateAsync(upstreamStream, upstreamTcp.Client, _upstreamProxy, connectCts.Token);
 
                 remoteUdpSocket = new Socket(upstreamRelayEndPoint.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
                 DisableUdpConnReset(remoteUdpSocket);
                 remoteUdpSocket.Bind(new IPEndPoint(upstreamRelayEndPoint.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0));
+
+                if (!_bypassList.IsEmpty)
+                    directUdpSocket = CreateRemoteUdpSocket();
             }
             else
-                remoteUdpSocket = CreateRemoteUdpSocket();
+                directUdpSocket = CreateRemoteUdpSocket();
 
             await clientStream.WriteAsync(BuildSocks5Reply(0x00, boundEndPoint), cancellationToken);
 
@@ -379,7 +391,6 @@ public sealed class ProxyServer
             var upstreamControlTask = upstreamStream != null ? MonitorControlStreamAsync(upstreamStream, sessionCts) : Task.CompletedTask;
 
             var clientReceiveAny = new IPEndPoint(clientUdpSocket.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0);
-            var remoteReceiveAny = new IPEndPoint(remoteUdpSocket.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0);
 
             var clientToRemoteTask = Task.Run(async () =>
             {
@@ -411,20 +422,24 @@ public sealed class ProxyServer
                     Interlocked.Exchange(ref lastActivity, Environment.TickCount64);
 
                     var payloadLength = result.ReceivedBytes - payloadOffset;
+                    var isBypassedHost = _bypassList.Matches(dstHost);
                     try
                     {
-                        if (upstreamRelayEndPoint != null)
+                        if (directUdpSocket != null && (upstreamRelayEndPoint == null || isBypassedHost))
                         {
-                            await remoteUdpSocket.SendToAsync(buffer.AsMemory(0, result.ReceivedBytes), SocketFlags.None, upstreamRelayEndPoint, sessionCts.Token);
-                            Interlocked.Add(ref bytesRelayed, payloadLength);
-                        }
-                        else
-                        {
-                            var targetIp = await ResolveUdpTargetAsync(dstHost, remoteUdpSocket, sessionCts.Token);
+                            if (bypassOnlyDirect && !isBypassedHost)
+                                continue;
+
+                            var targetIp = await ResolveUdpTargetAsync(dstHost, directUdpSocket, sessionCts.Token);
                             if (targetIp == null)
                                 continue;
 
-                            await remoteUdpSocket.SendToAsync(buffer.AsMemory(payloadOffset, payloadLength), SocketFlags.None, new IPEndPoint(targetIp, dstPort), sessionCts.Token);
+                            await directUdpSocket.SendToAsync(buffer.AsMemory(payloadOffset, payloadLength), SocketFlags.None, new IPEndPoint(targetIp, dstPort), sessionCts.Token);
+                            Interlocked.Add(ref bytesRelayed, payloadLength);
+                        }
+                        else if (remoteUdpSocket != null && upstreamRelayEndPoint != null)
+                        {
+                            await remoteUdpSocket.SendToAsync(buffer.AsMemory(0, result.ReceivedBytes), SocketFlags.None, upstreamRelayEndPoint, sessionCts.Token);
                             Interlocked.Add(ref bytesRelayed, payloadLength);
                         }
                     }
@@ -435,32 +450,31 @@ public sealed class ProxyServer
                 }
             });
 
-            var remoteToClientTask = Task.Run(async () =>
-            {
-                var buffer = new byte[65536];
-                var sendBuffer = new byte[65536 + 262];
-                while (!sessionCts.IsCancellationRequested)
+            var remoteToClientTask = remoteUdpSocket != null && upstreamRelayEndPoint != null
+                ? Task.Run(async () =>
                 {
-                    SocketReceiveFromResult result;
-                    try
+                    var remoteReceiveAny = new IPEndPoint(remoteUdpSocket.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0);
+                    var buffer = new byte[65536];
+                    while (!sessionCts.IsCancellationRequested)
                     {
-                        result = await remoteUdpSocket.ReceiveFromAsync(buffer, SocketFlags.None, remoteReceiveAny, sessionCts.Token);
-                    }
-                    catch (Exception ex)
-                    {
-                        LogUnexpected($"SOCKS5-UDP remote receive error for {url}", ex, sessionCts.Token);
-                        break;
-                    }
+                        SocketReceiveFromResult result;
+                        try
+                        {
+                            result = await remoteUdpSocket.ReceiveFromAsync(buffer, SocketFlags.None, remoteReceiveAny, sessionCts.Token);
+                        }
+                        catch (Exception ex)
+                        {
+                            LogUnexpected($"SOCKS5-UDP remote receive error for {url}", ex, sessionCts.Token);
+                            break;
+                        }
 
-                    var targetClient = Volatile.Read(ref clientUdpEndPoint);
-                    if (targetClient == null || result.RemoteEndPoint is not IPEndPoint remoteSender)
-                        continue;
+                        var targetClient = Volatile.Read(ref clientUdpEndPoint);
+                        if (targetClient == null || result.RemoteEndPoint is not IPEndPoint remoteSender)
+                            continue;
 
-                    Interlocked.Exchange(ref lastActivity, Environment.TickCount64);
+                        Interlocked.Exchange(ref lastActivity, Environment.TickCount64);
 
-                    try
-                    {
-                        if (upstreamRelayEndPoint != null)
+                        try
                         {
                             if (!NormalizeAddress(remoteSender.Address).Equals(NormalizeAddress(upstreamRelayEndPoint.Address)) || remoteSender.Port != upstreamRelayEndPoint.Port)
                                 continue;
@@ -468,7 +482,40 @@ public sealed class ProxyServer
                             await clientUdpSocket.SendToAsync(buffer.AsMemory(0, result.ReceivedBytes), SocketFlags.None, targetClient, sessionCts.Token);
                             Interlocked.Add(ref bytesRelayed, result.ReceivedBytes);
                         }
-                        else
+                        catch (Exception ex)
+                        {
+                            LogUnexpected($"SOCKS5-UDP remote-to-client send error for {url}", ex, sessionCts.Token);
+                        }
+                    }
+                })
+                : Task.CompletedTask;
+
+            var directToClientTask = directUdpSocket != null
+                ? Task.Run(async () =>
+                {
+                    var directReceiveAny = new IPEndPoint(directUdpSocket.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0);
+                    var buffer = new byte[65536];
+                    var sendBuffer = new byte[65536 + 262];
+                    while (!sessionCts.IsCancellationRequested)
+                    {
+                        SocketReceiveFromResult result;
+                        try
+                        {
+                            result = await directUdpSocket.ReceiveFromAsync(buffer, SocketFlags.None, directReceiveAny, sessionCts.Token);
+                        }
+                        catch (Exception ex)
+                        {
+                            LogUnexpected($"SOCKS5-UDP direct receive error for {url}", ex, sessionCts.Token);
+                            break;
+                        }
+
+                        var targetClient = Volatile.Read(ref clientUdpEndPoint);
+                        if (targetClient == null || result.RemoteEndPoint is not IPEndPoint remoteSender)
+                            continue;
+
+                        Interlocked.Exchange(ref lastActivity, Environment.TickCount64);
+
+                        try
                         {
                             var normalizedSender = new IPEndPoint(NormalizeAddress(remoteSender.Address), remoteSender.Port);
                             var headerLen = WriteSocks5UdpHeader(sendBuffer, normalizedSender);
@@ -479,20 +526,24 @@ public sealed class ProxyServer
                             await clientUdpSocket.SendToAsync(sendBuffer.AsMemory(0, headerLen + result.ReceivedBytes), SocketFlags.None, targetClient, sessionCts.Token);
                             Interlocked.Add(ref bytesRelayed, result.ReceivedBytes);
                         }
+                        catch (Exception ex)
+                        {
+                            LogUnexpected($"SOCKS5-UDP direct-to-client send error for {url}", ex, sessionCts.Token);
+                        }
                     }
-                    catch (Exception ex)
-                    {
-                        LogUnexpected($"SOCKS5-UDP remote-to-client send error for {url}", ex, sessionCts.Token);
-                    }
-                }
-            });
+                })
+                : Task.CompletedTask;
 
             try
             {
+                var activeTasks = new List<Task> { controlTask, clientToRemoteTask };
                 if (upstreamStream != null)
-                    await Task.WhenAny(controlTask, upstreamControlTask, clientToRemoteTask, remoteToClientTask);
-                else
-                    await Task.WhenAny(controlTask, clientToRemoteTask, remoteToClientTask);
+                    activeTasks.Add(upstreamControlTask);
+                if (remoteUdpSocket != null)
+                    activeTasks.Add(remoteToClientTask);
+                if (directUdpSocket != null)
+                    activeTasks.Add(directToClientTask);
+                await Task.WhenAny(activeTasks);
             }
             finally
             {
@@ -505,13 +556,14 @@ public sealed class ProxyServer
                 }
 
                 clientUdpSocket.Dispose();
-                remoteUdpSocket.Dispose();
+                remoteUdpSocket?.Dispose();
+                directUdpSocket?.Dispose();
                 upstreamStream?.Dispose();
                 upstreamTcp?.Dispose();
 
                 try
                 {
-                    await Task.WhenAll(controlTask, upstreamControlTask, clientToRemoteTask, remoteToClientTask, watchdogTask);
+                    await Task.WhenAll(controlTask, upstreamControlTask, clientToRemoteTask, remoteToClientTask, directToClientTask, watchdogTask);
                 }
                 catch (Exception ex)
                 {
@@ -519,12 +571,12 @@ public sealed class ProxyServer
                 }
             }
 
-            LogRequest("SOCKS5-UDP", url, "200", Interlocked.Read(ref bytesRelayed));
+            LogRequest("SOCKS5-UDP", url, "200", Interlocked.Read(ref bytesRelayed), associateBypassed);
         }
         catch (Exception ex)
         {
             _logger.Warning($"SOCKS5-UDP failed for {url}", ex);
-            LogRequest("SOCKS5-UDP", url, "503", Interlocked.Read(ref bytesRelayed));
+            LogRequest("SOCKS5-UDP", url, "503", Interlocked.Read(ref bytesRelayed), associateBypassed);
             try
             {
                 await clientStream.WriteAsync(new byte[] { 0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0 }, cancellationToken);
@@ -537,6 +589,7 @@ public sealed class ProxyServer
         {
             clientUdpSocket?.Dispose();
             remoteUdpSocket?.Dispose();
+            directUdpSocket?.Dispose();
             upstreamStream?.Dispose();
             upstreamTcp?.Dispose();
         }
@@ -741,7 +794,7 @@ public sealed class ProxyServer
             if (username != _auth.Username)
             {
                 await clientStream.WriteAsync(new byte[] { 0x00, 0x5B, 0, 0, 0, 0, 0, 0 }, cancellationToken);
-                LogRequest("SOCKS4", "socks4://client", "407", clientStream.BytesWritten);
+                LogRequest("SOCKS4", "socks4://client", "407", clientStream.BytesWritten, false);
                 return;
             }
         }
@@ -763,18 +816,19 @@ public sealed class ProxyServer
             targetHost = new IPAddress(ipBytes).ToString();
 
         var url = $"socks4://{targetHost}:{port}";
+        var bypassed = ShouldBypassUpstream(targetHost);
         Stream? upstreamStream = null;
         try
         {
             upstreamStream = await ConnectUpstreamAsync(targetHost, port, cancellationToken);
             await clientStream.WriteAsync(new byte[] { 0x00, 0x5A, 0, 0, 0, 0, 0, 0 }, cancellationToken);
             await RelayBidirectionalAsync(inputCombinedStream, upstreamStream, _timeout, cancellationToken);
-            LogRequest("SOCKS4", url, "200", clientStream.BytesWritten);
+            LogRequest("SOCKS4", url, "200", clientStream.BytesWritten, bypassed);
         }
         catch (Exception ex)
         {
             _logger.Warning($"SOCKS4 failed for {url}", ex);
-            LogRequest("SOCKS4", url, "503", clientStream.BytesWritten);
+            LogRequest("SOCKS4", url, "503", clientStream.BytesWritten, bypassed);
             try
             {
                 await clientStream.WriteAsync(new byte[] { 0x00, 0x5B, 0, 0, 0, 0, 0, 0 }, cancellationToken);
@@ -799,17 +853,18 @@ public sealed class ProxyServer
         }
 
         var url = $"https://{sni}:443";
+        var bypassed = ShouldBypassUpstream(sni);
         Stream? upstreamStream = null;
         try
         {
             upstreamStream = await ConnectUpstreamAsync(sni, 443, cancellationToken);
             await RelayBidirectionalAsync(inputCombinedStream, upstreamStream, _timeout, cancellationToken);
-            LogRequest("TLS-SNI", url, "200", clientStream.BytesWritten);
+            LogRequest("TLS-SNI", url, "200", clientStream.BytesWritten, bypassed);
         }
         catch (Exception ex)
         {
             _logger.Warning($"TLS-SNI failed for {url}", ex);
-            LogRequest("TLS-SNI", url, "503", clientStream.BytesWritten);
+            LogRequest("TLS-SNI", url, "503", clientStream.BytesWritten, bypassed);
         }
         finally
         {
@@ -876,7 +931,7 @@ public sealed class ProxyServer
             {
                 var unauthorizedResponse = Encoding.ASCII.GetBytes("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Prxy\"\r\nContent-Length: 12\r\n\r\nUnauthorized");
                 await clientStream.WriteAsync(unauthorizedResponse, cancellationToken);
-                LogRequest(method, target, "407", clientStream.BytesWritten);
+                LogRequest(method, target, "407", clientStream.BytesWritten, false);
                 return;
             }
         }
@@ -887,6 +942,7 @@ public sealed class ProxyServer
             var host = hostPort[0];
             var port = hostPort.Length > 1 && int.TryParse(hostPort[1], out var p) ? p : 443;
             var url = $"https://{host}:{port}";
+            var bypassed = ShouldBypassUpstream(host);
 
             Stream? upstreamStream = null;
             try
@@ -895,12 +951,12 @@ public sealed class ProxyServer
                 var okResponse = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\n\r\n");
                 await clientStream.WriteAsync(okResponse, cancellationToken);
                 await RelayBidirectionalAsync(inputCombinedStream, upstreamStream, _timeout, cancellationToken);
-                LogRequest("CONNECT", url, "200", clientStream.BytesWritten);
+                LogRequest("CONNECT", url, "200", clientStream.BytesWritten, bypassed);
             }
             catch (Exception ex)
             {
                 _logger.Warning($"CONNECT failed for {url}", ex);
-                LogRequest("CONNECT", url, "503", clientStream.BytesWritten);
+                LogRequest("CONNECT", url, "503", clientStream.BytesWritten, bypassed);
                 var errorResponse = Encoding.ASCII.GetBytes("HTTP/1.1 503 Service Unavailable\r\n\r\n");
                 try
                 {
@@ -937,6 +993,7 @@ public sealed class ProxyServer
             }
 
             var requestUrl = $"http://{host}:{port}{pathAndQuery}";
+            var bypassed = ShouldBypassUpstream(host);
             Stream? upstreamStream = null;
             try
             {
@@ -952,12 +1009,12 @@ public sealed class ProxyServer
                 await upstreamStream.WriteAsync(headerBytes, cancellationToken);
 
                 await RelayBidirectionalAsync(inputCombinedStream, upstreamStream, _timeout, cancellationToken);
-                LogRequest(method, requestUrl, "200", clientStream.BytesWritten);
+                LogRequest(method, requestUrl, "200", clientStream.BytesWritten, bypassed);
             }
             catch (Exception ex)
             {
                 _logger.Warning($"{method} failed for {requestUrl}", ex);
-                LogRequest(method, requestUrl, "503", clientStream.BytesWritten);
+                LogRequest(method, requestUrl, "503", clientStream.BytesWritten, bypassed);
                 var errorResponse = Encoding.ASCII.GetBytes("HTTP/1.1 503 Service Unavailable\r\n\r\n");
                 try
                 {
@@ -974,12 +1031,15 @@ public sealed class ProxyServer
         }
     }
 
+    private bool ShouldBypassUpstream(string targetHost) =>
+        _upstreamProxy != null && _bypassList.Matches(targetHost);
+
     private async Task<Stream> ConnectUpstreamAsync(string targetHost, int targetPort, CancellationToken cancellationToken)
     {
         using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         connectCts.CancelAfter(_timeout);
 
-        if (_upstreamProxy == null)
+        if (_upstreamProxy == null || ShouldBypassUpstream(targetHost))
         {
             var tcpClient = new TcpClient();
             try
@@ -1482,11 +1542,12 @@ public sealed class ProxyServer
         _logger.Error(context, ex);
     }
 
-    private void LogRequest(string method, string url, string status, long bytes)
+    private void LogRequest(string method, string url, string status, long bytes, bool bypassed)
     {
         if (_log)
         {
-            var line = $"[{method}] {url} -> {status} ({FormatBytes(bytes)})";
+            var suffix = bypassed ? " [direct]" : string.Empty;
+            var line = $"[{method}] {url} -> {status} ({FormatBytes(bytes)}){suffix}";
             Console.WriteLine(line);
             _logger.Info(line);
         }

@@ -10,17 +10,31 @@ public sealed class FileLogger : IDisposable
     private readonly string _filePath;
     private readonly string _backupPath;
     private readonly int _processId;
+    private readonly bool _enabled;
     private readonly Lock _lock = new();
     private StreamWriter? _writer;
     private bool _disposed;
+
+    public static FileLogger Disabled { get; } = new();
+
+    private FileLogger()
+    {
+        _filePath = string.Empty;
+        _backupPath = string.Empty;
+        _processId = 0;
+        _enabled = false;
+    }
 
     public FileLogger(string filePath)
     {
         _filePath = Path.GetFullPath(filePath);
         _backupPath = $"{_filePath}.1";
         _processId = Environment.ProcessId;
+        _enabled = true;
         OpenWriter();
     }
+
+    public bool IsEnabled => _enabled;
 
     public string FilePath => _filePath;
 
@@ -36,6 +50,9 @@ public sealed class FileLogger : IDisposable
 
     public void Dispose()
     {
+        if (!_enabled)
+            return;
+
         lock (_lock)
         {
             if (_disposed)
@@ -98,6 +115,9 @@ public sealed class FileLogger : IDisposable
 
     private void WriteEntry(string level, string message, Exception? exception)
     {
+        if (!_enabled)
+            return;
+
         var sb = new StringBuilder(256);
         sb.Append('[');
         sb.Append(DateTimeOffset.Now.ToString("yyyy-MM-dd HH:mm:ss.fff"));
