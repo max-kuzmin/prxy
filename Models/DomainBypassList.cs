@@ -24,6 +24,18 @@ public sealed class DomainBypassList
                 if (entry.Length == 0)
                     continue;
 
+                var schemeIndex = entry.IndexOf("://", StringComparison.Ordinal);
+                if (schemeIndex >= 0)
+                    entry = entry[(schemeIndex + 3)..];
+
+                var pathIndex = entry.IndexOf('/');
+                if (pathIndex >= 0)
+                    entry = entry[..pathIndex];
+
+                entry = entry.Trim();
+                if (entry.Length == 0)
+                    continue;
+
                 if (entry == "*")
                 {
                     _matchAll = true;

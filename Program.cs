@@ -132,6 +132,10 @@ public sealed class Program
             {
                 logger.Error("Unobserved task exception.", eventArgs.Exception);
             };
+            AppDomain.CurrentDomain.ProcessExit += (sender, eventArgs) =>
+            {
+                logger.Info("ProcessExit raised.");
+            };
         }
 
         var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "unknown";

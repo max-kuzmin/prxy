@@ -61,7 +61,17 @@ public sealed class ProxyServer
 
                 while (!cancellationToken.IsCancellationRequested)
                 {
-                    var clientSocket = await listener.AcceptSocketAsync(cancellationToken);
+                    Socket clientSocket;
+                    try
+                    {
+                        clientSocket = await listener.AcceptSocketAsync(cancellationToken);
+                    }
+                    catch (SocketException ex) when (IsTransientAcceptError(ex.SocketErrorCode))
+                    {
+                        _logger.Warning($"Transient accept error ({ex.SocketErrorCode}). Continuing listener loop.", ex);
+                        continue;
+                    }
+
                     _ = HandleConnectionAsync(clientSocket, cancellationToken);
                 }
             }
@@ -144,7 +154,8 @@ public sealed class ProxyServer
         }
         catch (Exception ex)
         {
-            LogUnexpected($"Unhandled connection error from {remoteEndpointText}", ex, cancellationToken);
+            if (!IsExpectedDisconnect(ex))
+                LogUnexpected($"Unhandled connection error from {remoteEndpointText}", ex, cancellationToken);
         }
     }
 
@@ -1516,6 +1527,31 @@ public sealed class ProxyServer
         if (bytes < 1024 * 1024)
             return $"{(double)bytes / 1024:F1} KB";
         return $"{(double)bytes / (1024 * 1024):F2} MB";
+    }
+
+    private static bool IsTransientAcceptError(SocketError errorCode) =>
+        errorCode is SocketError.ConnectionReset
+            or SocketError.ConnectionAborted
+            or SocketError.NetworkReset
+            or SocketError.TimedOut
+            or SocketError.Interrupted
+            or SocketError.NetworkUnreachable
+            or SocketError.HostUnreachable;
+
+    private static bool IsExpectedDisconnect(Exception ex)
+    {
+        if (ex is EndOfStreamException)
+            return true;
+
+        var socketException = ex as SocketException ?? (ex as IOException)?.InnerException as SocketException;
+        if (socketException == null)
+            return false;
+
+        return socketException.SocketErrorCode is SocketError.ConnectionReset
+            or SocketError.ConnectionAborted
+            or SocketError.Shutdown
+            or SocketError.NetworkReset
+            or SocketError.TimedOut;
     }
 
     private void LogUnexpected(string context, Exception ex, CancellationToken cancellationToken)
